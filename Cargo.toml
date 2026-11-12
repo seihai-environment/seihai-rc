@@ -1,0 +1,20 @@
+[package]
+name = "seihai-rc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "A Graal Remote Control (RC) client for server staff: players, accounts, options, files and NPC Control."
+repository = "https://github.com/squirelworks/seihai-rc"
+publish = false
+
+[lib]
+name = "seihai_rc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "seihai-rc"
+path = "src/main.rs"
+
+[dependencies]
+# Protocol, framing, version profiles and scripting shared with the Seihai client.
+seihai-core = { git = "https://github.com/squirelworks/seihai", tag = "v0.0.6", default-features = false }
