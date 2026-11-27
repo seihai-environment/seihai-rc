@@ -126,6 +126,7 @@ fn params(kind: RcKind) -> LoginParams {
         password: "labpw".into(),
         key: 0x35,
         nickname: Some("Lab RC".into()),
+        identity: None,
     }
 }
 
@@ -193,8 +194,9 @@ fn events_keep_server_order() {
     h.join().unwrap();
 }
 
-/// Signature, then ADDPLAYER, the same id with new props, DELPLAYER, and
-/// ADDPLAYER again. The resend is what the fork does when props change.
+/// Signature, then ADDPLAYER, the same id with new props, DELPLAYER,
+/// ADDPLAYER again, then OTHERPLPROPS with a new nickname. The resend is
+/// what the fork does when props change.
 fn fake_gserver_resend() -> (String, thread::JoinHandle<()>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap().to_string();
@@ -225,6 +227,12 @@ fn fake_gserver_resend() -> (String, thread::JoinHandle<()>) {
             &mut codec,
             &[addplayer(6, "test205", "onlinestartlocal.nw", "default")],
         );
+        thread::sleep(gap);
+        // OTHERPLPROPS (8): id 6, nickname "Ally" only. Whether the fork
+        // sends this to an RC is **check**; the RC must apply it if it does.
+        let mut p = vec![gchar(0), gchar(6), gchar(0)];
+        push_gstring(&mut p, b"Ally");
+        send_msgs(&mut s, &mut codec, &[message(8, &p)]);
         let mut rest = Vec::new();
         let _ = s.read_to_end(&mut rest);
     });
@@ -254,10 +262,11 @@ fn repeated_addplayer_is_an_update() {
             ("update", "cave.nw", "Ally"),
             ("offline", "", ""),
             ("online", "onlinestartlocal.nw", "default"),
+            ("update", "onlinestartlocal.nw", "Ally"),
         ]
     );
     assert_eq!(s.players.players[&6].level, "onlinestartlocal.nw");
-    assert_eq!(s.players.players[&6].nickname, "default");
+    assert_eq!(s.players.players[&6].nickname, "Ally");
     s.close();
     h.join().unwrap();
 }
@@ -271,10 +280,26 @@ fn fake_listserver(refuse: bool) -> (String, thread::JoinHandle<ListSeen>) {
     let h = thread::spawn(move || {
         let (mut s, _) = l.accept().unwrap();
         s.set_read_timeout(Some(TIMEOUT)).unwrap();
-        let hs = zlib_decompress(&read_raw_frame(&mut s)).unwrap();
-        assert_eq!(hs[0] - 0x20, 5);
-        let mut codec = Codec::gen5(hs[1] - 0x20);
-        let account = split_messages(&codec.decode(&read_raw_frame(&mut s)).unwrap());
+        let mut hs = zlib_decompress(&read_raw_frame(&mut s)).unwrap();
+        // Id 5 (gen 5, the 2004 RC): the login follows in its own frame.
+        // Id 0 (plain zlib, the 2002/05/02 RC): the login is in the same
+        // frame, as rc141 sends it; a lone id 0 is answered as a login by
+        // the real listserver, so it is refused here.
+        let (mut codec, account) = match hs[0] - 0x20 {
+            5 => {
+                let mut codec = Codec::gen5(hs[1] - 0x20);
+                let account = split_messages(&codec.decode(&read_raw_frame(&mut s)).unwrap());
+                (codec, account)
+            }
+            0 => {
+                let end = hs.iter().position(|b| *b == b'\n').unwrap() + 1;
+                let account = split_messages(&hs[end..]);
+                assert!(!account.is_empty(), "classic login sent in a second frame");
+                hs.truncate(end);
+                (Codec::Plain, account)
+            }
+            id => panic!("unexpected RC list handshake id {id}"),
+        };
         if refuse {
             send_msgs(
                 &mut s,
@@ -317,7 +342,7 @@ fn fake_listserver(refuse: bool) -> (String, thread::JoinHandle<ListSeen>) {
 #[test]
 fn rc_list_from_listserver() {
     let (addr, h) = fake_listserver(false);
-    let reply = fetch_rc_list(&addr, "GSERV025", "labrc", "labpw", 0x11, TIMEOUT).unwrap();
+    let reply = fetch_rc_list(&addr, false, "labrc", "labpw", 0x11, TIMEOUT).unwrap();
     assert_eq!(reply.servers.len(), 2);
     assert_eq!(reply.servers[0].kind, "H");
     assert_eq!(reply.servers[0].name, "My Server");
@@ -325,9 +350,22 @@ fn rc_list_from_listserver() {
     let s = pick(&reply.servers, "classic").unwrap();
     assert_eq!((s.host.as_str(), s.port), ("127.0.0.1", 14803));
     let (hs, account) = h.join().unwrap();
-    assert_eq!(&hs[1..], b"1GSERV025\n");
+    // The 2004 RC's handshake (lab 2026-11-13): key, then `rc`.
+    assert_eq!(&hs[1..], b"1rc\n");
     assert_eq!(account.len(), 1);
     assert_eq!(account[0].id, 1);
+    assert_eq!(account[0].payload, b"%labrc%labpw");
+}
+
+#[test]
+fn rc_list_from_listserver_classic() {
+    let (addr, h) = fake_listserver(false);
+    let reply = fetch_rc_list(&addr, true, "labrc", "labpw", 0x11, TIMEOUT).unwrap();
+    assert_eq!(reply.servers.len(), 2);
+    let (hs, account) = h.join().unwrap();
+    // The 2002/05/02 RC's handshake: id 0, then `rc`, and the login in the
+    // same plain zlib frame.
+    assert_eq!(hs, b" rc\n");
     assert_eq!(account[0].payload, b"%labrc%labpw");
 }
 
@@ -521,7 +559,7 @@ fn servers_command_uses_the_secure_handshake() {
 #[test]
 fn rc_list_refused() {
     let (addr, h) = fake_listserver(true);
-    match fetch_rc_list(&addr, "GSERV025", "nobody", "x", 0x11, TIMEOUT) {
+    match fetch_rc_list(&addr, false, "nobody", "x", 0x11, TIMEOUT) {
         Err(ListError::Refused(why)) => assert_eq!(why, "Account does not exist."),
         other => panic!("wrong result: {other:?}"),
     }
@@ -626,6 +664,10 @@ fn fake_gserver_actions(answer_kick: bool) -> (String, thread::JoinHandle<Vec<Me
         };
         while let Some(frame) = read_raw_frame_timeout(&mut s) {
             for m in split_messages(&codec.decode(&frame).unwrap()) {
+                if m.id == 2 {
+                    // The nickname after the login; checked in the rcs tests.
+                    continue;
+                }
                 match m.id {
                     61 if answer_kick => {
                         send_msgs(&mut s, &mut codec, &[message(56, &m.payload)]);
@@ -731,6 +773,81 @@ fn run_group(group: &str, addr: &str, extra: &[&str]) -> (bool, String, String) 
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
+}
+
+#[test]
+fn rcs_list_prints_only_the_rcs_from_the_player_list() {
+    let (addr, h) = fake_gserver(true);
+    let (ok, out, err) = run_group("rcs", &addr, &["list"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("200  staff"), "{out}");
+    assert!(out.contains("*staff"), "{out}");
+    assert!(!out.contains("alice"), "a player is not an RC: {out}");
+    assert!(out.contains("1 other RC(s)"), "{out}");
+    let seen = h.join().unwrap();
+    // Built from ADDPLAYER/DELPLAYER only: id 65 is never sent.
+    assert!(seen.after.iter().all(|m| m.id != 65), "{:?}", seen.after);
+    // With no --nick the CLI sends `*account`, as real RCs always send one.
+    assert_eq!(seen.after[0].id, 2);
+    assert_eq!(seen.after[0].payload, b" &*labrc");
+}
+
+#[test]
+fn no_nick_sends_no_nickname() {
+    let (addr, h) = fake_gserver(true);
+    let (ok, _, err) = run_group("rcs", &addr, &["list", "--no-nick"]);
+    assert!(ok, "{err}");
+    let seen = h.join().unwrap();
+    assert!(seen.after.iter().all(|m| m.id != 2), "{:?}", seen.after);
+}
+
+#[test]
+fn players_list_json() {
+    let (addr, h) = fake_gserver(true);
+    let (ok, out, err) = run_group("players", &addr, &["list", "--json"]);
+    assert!(ok, "{err}");
+    assert_eq!(
+        out.trim(),
+        concat!(
+            "[{\"id\":2,\"kind\":\"player\",\"account\":\"alice\",\"nickname\":\"Alice\",",
+            "\"level\":\"start.nw\",\"status\":0,\"community\":\"alice\"},",
+            "{\"id\":200,\"kind\":\"rc\",\"account\":\"staff\",\"nickname\":\"*staff\",",
+            "\"level\":\" \",\"status\":0,\"community\":\"staff\"}]"
+        )
+    );
+    h.join().unwrap();
+}
+
+#[test]
+fn json_and_tsv_together_are_refused() {
+    let (ok, _, err) = run_group("players", "127.0.0.1:1", &["list", "--json", "--tsv"]);
+    assert!(!ok);
+    assert!(err.contains("--json or --tsv"), "{err}");
+}
+
+#[test]
+fn identity_is_sent_after_the_password() {
+    let (addr, h) = fake_gserver(true);
+    let (ok, _, err) = run_group("rcs", &addr, &["list", "--identity", "win,lab"]);
+    assert!(ok, "{err}");
+    let seen = h.join().unwrap();
+    assert!(
+        seen.login.ends_with(b"%labrc%labpwwin,lab\n"),
+        "{:?}",
+        seen.login
+    );
+}
+
+#[test]
+fn rcs_list_tsv() {
+    let (addr, h) = fake_gserver(true);
+    let (ok, out, err) = run_group("rcs", &addr, &["list", "--tsv"]);
+    assert!(ok, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "id\taccount\tnickname\tstatus\tcommunity");
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines[1].starts_with("200\tstaff\t*staff\t"), "{out}");
+    h.join().unwrap();
 }
 
 #[test]
@@ -992,6 +1109,56 @@ fn players_props_set_sends_76_and_reads_back() {
     let ids: Vec<u8> = seen.iter().map(|m| m.id).collect();
     assert_eq!(ids, [73, 76, 73]);
     assert!(seen[1].payload.starts_with(b"#bob$main"));
+}
+
+#[test]
+fn players_props_set_changes_flags_weapons_and_images() {
+    let (addr, h) = fake_gserver_actions(false);
+    let (ok, out, err) = run_players(
+        &addr,
+        &[
+            "props",
+            "bob",
+            "--set",
+            "sword=3,head=head5.png,level=cave.nw,kills=300",
+            "--add-flag",
+            "quest=2",
+            "--add-weapon",
+            "lantern",
+            "--remove-weapon",
+            "bow",
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(err.contains("set the props for bob"), "{err}");
+    assert!(
+        out.contains("   8  sword                 3 sword1.png\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  11  head                  head5.png\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  20  level                 cave.nw\n"),
+        "{out}"
+    );
+    assert!(out.contains("  27  kills                 300\n"), "{out}");
+    assert!(out.contains("flags: 1\n  quest=2\n"), "{out}");
+    assert!(
+        out.contains("weapons: bomb, -gr_movement, lantern\n"),
+        "{out}"
+    );
+    let seen = h.join().unwrap();
+    let ids: Vec<u8> = seen.iter().map(|m| m.id).collect();
+    assert_eq!(ids, [73, 76, 73]);
+}
+
+#[test]
+fn players_props_refuses_an_empty_flag_before_logging_in() {
+    let (ok, _, err) = run_players("127.0.0.1:1", &["props", "bob", "--add-flag", "=1"]);
+    assert!(!ok);
+    assert!(err.contains("--add-flag needs"), "{err}");
 }
 
 #[test]

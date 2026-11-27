@@ -86,10 +86,159 @@ pub fn gtokenize(lines: &str) -> String {
     seihai_core::net::gtokenize(lines)
 }
 
-/// Read tokenized text back into lines. A quoted item runs to its closing
-/// quote (`""` inside is one `"`); an unquoted item runs to the next comma.
-/// Spaces around an item are dropped. Empty text gives no lines.
+/// Graal's tokenized text the way the real RCs write it (lab 2026-11-13):
+/// one item per line, quoted only when it starts with a quote or holds a
+/// byte outside 33..126, a comma or a slash; inside quotes `\` and `"` are
+/// doubled. An empty line is an empty item. Unlike [`gtokenize`], a plain
+/// word stays bare: the 2004 RC sent `}` and `labnpcflag=1` unquoted.
+///
+/// Every current server reads this form. Use [`rc_tokenize_for`] for a
+/// seihai-gserver from before seihai-gserver#160, which keeps backslashes
+/// as sent, so doubling them there would double every backslash on each
+/// save (#56).
+pub fn rc_tokenize(lines: &[&str]) -> String {
+    rc_tokenize_for(ServerTextProfile::GserverV2Seihai, lines)
+}
+
+/// [`rc_tokenize`] for `profile`: the encoder [`gdetokenize_for`] reverses.
+/// Backslashes inside quotes are doubled only where the profile's server
+/// reads them doubled.
+pub fn rc_tokenize_for(profile: ServerTextProfile, lines: &[&str]) -> String {
+    let double = profile.doubles_quoted_backslashes();
+    lines
+        .iter()
+        .map(|line| {
+            let complex = line.starts_with('"')
+                || line
+                    .chars()
+                    .any(|c| (c as u32) < 33 || (c as u32) > 126 || c == ',' || c == '/');
+            if complex {
+                let line = if double {
+                    line.replace('\\', "\\\\")
+                } else {
+                    (*line).to_string()
+                };
+                format!("\"{}\"", line.replace('"', "\"\""))
+            } else {
+                (*line).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// How a connected server encodes tokenized RC text.
+///
+/// Same idea as client version profiles: identical wire bytes can mean
+/// different logical text depending on the producer. Quirks live in this
+/// table. Unknown servers use [`Self::SeihaiGserver`], which reads like
+/// the real servers and real RCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ServerTextProfile {
+    /// seihai-gserver since seihai-gserver#160: backslashes are doubled
+    /// inside quoted fields, as real RCs, gs2lib and GServer-v2 write
+    /// them. It names itself in a `Server:` line. Default for an unknown
+    /// server.
+    #[default]
+    SeihaiGserver,
+    /// seihai-gserver before #160 (no `Server:` line): backslashes in
+    /// quoted fields stay as sent. Only chosen by name.
+    SeihaiGserverLegacy,
+    /// GServer-v2 `seihai` branch: backslashes are doubled inside quoted
+    /// fields on the wire, so a GET decoder must undouble them.
+    GserverV2Seihai,
+    /// GServer-v2 upstream beta4. Pinned from its source at `bc54973`
+    /// (2026-11-17): NPC, class and flag text goes out through its CSV
+    /// writer, which quotes a line holding `"`, `,`, `\` or a byte outside
+    /// 32..126 and doubles both `"` and `\` inside the quotes. So it reads
+    /// like [`Self::GserverV2Seihai`] for backslashes.
+    GserverV2Beta4,
+}
+
+impl ServerTextProfile {
+    /// CLI / config names.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SeihaiGserver => "seihai-gserver",
+            Self::SeihaiGserverLegacy => "seihai-gserver-legacy",
+            Self::GserverV2Seihai => "gserver-v2-seihai",
+            Self::GserverV2Beta4 => "gserver-v2-beta4",
+        }
+    }
+
+    /// Parse a CLI name. Accepts the `as_str` forms and a few short aliases.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "seihai-gserver" | "seihai" | "gserver" => Some(Self::SeihaiGserver),
+            "seihai-gserver-legacy" | "legacy" => Some(Self::SeihaiGserverLegacy),
+            "gserver-v2-seihai" | "gserver-v2" | "fork" => Some(Self::GserverV2Seihai),
+            "gserver-v2-beta4" | "beta4" => Some(Self::GserverV2Beta4),
+            _ => None,
+        }
+    }
+
+    /// Whether the server doubles `\` inside quoted fields, both in what
+    /// it sends and in what it expects to read.
+    pub fn doubles_quoted_backslashes(self) -> bool {
+        match self {
+            Self::SeihaiGserverLegacy => false,
+            Self::SeihaiGserver | Self::GserverV2Seihai | Self::GserverV2Beta4 => true,
+        }
+    }
+
+    /// Whether quoted fields undouble `\\` to `\`.
+    pub fn undouble_quoted_backslashes(self) -> bool {
+        self.doubles_quoted_backslashes()
+    }
+
+    /// The profile a server names in its `Server: ` line (id 74, sent in
+    /// the NC login burst): seihai-gserver sends `Server: seihai-gserver
+    /// VERSION`, the GServer-v2 `seihai` branch `Server: GServer-v2 (Seihai)
+    /// VERSION`. Any other `GServer-v2` or `GS2Emu` name is taken as
+    /// upstream beta4. `None` for any other line.
+    pub fn from_identity(line: &str) -> Option<Self> {
+        let name = line
+            .trim()
+            .strip_prefix("Server:")?
+            .trim()
+            .to_ascii_lowercase();
+        if name.starts_with("seihai-gserver") {
+            Some(Self::SeihaiGserver)
+        } else if name.starts_with("gserver-v2") || name.starts_with("gs2emu") {
+            if name.contains("seihai") {
+                Some(Self::GserverV2Seihai)
+            } else {
+                Some(Self::GserverV2Beta4)
+            }
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for ServerTextProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Read tokenized text back into lines with the default profile (`\\`
+/// inside quotes is one `\`). Prefer [`gdetokenize_for`] when the peer's
+/// profile is known.
 pub fn gdetokenize(text: &str) -> Vec<String> {
+    gdetokenize_for(ServerTextProfile::SeihaiGserver, text)
+}
+
+/// Read tokenized text back into lines for `profile`.
+///
+/// A quoted item runs to its closing quote (`""` inside is one `"`). With
+/// a profile that doubles them (all but
+/// [`ServerTextProfile::SeihaiGserverLegacy`]), `\\` inside quotes becomes
+/// one `\`; the legacy profile keeps backslashes literal. An unquoted item runs to
+/// the next comma. A final comma adds an empty field. Spaces around an
+/// item are dropped. Empty text gives no lines.
+pub fn gdetokenize_for(profile: ServerTextProfile, text: &str) -> Vec<String> {
+    let undouble = profile.undouble_quoted_backslashes();
     let mut out = Vec::new();
     let mut chars = text.chars().peekable();
     loop {
@@ -110,6 +259,9 @@ pub fn gdetokenize(text: &str) -> Vec<String> {
                     } else {
                         break;
                     }
+                } else if c == '\\' && undouble && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    item.push('\\');
                 } else {
                     item.push(c);
                 }
@@ -130,6 +282,9 @@ pub fn gdetokenize(text: &str) -> Vec<String> {
             item = item.trim_end().to_string();
         }
         out.push(item);
+        if text.ends_with(',') && chars.peek().is_none() {
+            out.push(String::new());
+        }
     }
     out
 }
@@ -137,6 +292,117 @@ pub fn gdetokenize(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rc_text_preserves_escaped_content_and_empty_fields() {
+        let lines = [r#"echo("hello", 1);"#, "", "ordinary", "", ""];
+        assert_eq!(gdetokenize(&rc_tokenize(&lines)), lines);
+        assert_eq!(gdetokenize("a,"), ["a", ""]);
+        assert_eq!(gdetokenize(",,"), ["", "", ""]);
+        assert_eq!(gdetokenize(r#""a,""b"",c""#), ["a,\"b\",c"]);
+        assert_eq!(gdetokenize(r#"C:\tmp"#), [r#"C:\tmp"#]);
+        assert!(gdetokenize("").is_empty());
+    }
+
+    /// One fixture per server text profile: same logical script, the wire
+    /// each producer emits for a quoted line with a backslash, and the
+    /// decode that profile must return.
+    #[test]
+    fn server_text_profile_fixtures_round_trip_quoted_backslash() {
+        // Logical script text an editor should show for one backslash.
+        let logical = r#"echo("C:\tmp", 1);"#;
+        // seihai-gserver before #160 quoted every field and doubled `"`
+        // only, so one backslash on the wire meant one in the script.
+        let legacy_wire = r#""echo(""C:\tmp"", 1);""#;
+        assert_eq!(
+            gdetokenize_for(ServerTextProfile::SeihaiGserverLegacy, legacy_wire),
+            [logical]
+        );
+        // GServer-v2 seihai doubles backslashes inside quotes. The same
+        // logical text therefore arrives with `\\` on the wire.
+        let fork_wire = r#""echo(""C:\\tmp"", 1);""#;
+        assert_eq!(
+            gdetokenize_for(ServerTextProfile::GserverV2Seihai, fork_wire),
+            [logical]
+        );
+        // seihai-gserver since #160 sends and reads the same form.
+        assert_eq!(
+            gdetokenize_for(ServerTextProfile::SeihaiGserver, fork_wire),
+            [logical]
+        );
+        // The legacy profile keeps those bytes doubled.
+        assert_eq!(
+            gdetokenize_for(ServerTextProfile::SeihaiGserverLegacy, fork_wire),
+            [r#"echo("C:\\tmp", 1);"#]
+        );
+        // beta4 doubles backslashes inside quotes like the fork.
+        assert_eq!(
+            gdetokenize_for(ServerTextProfile::GserverV2Beta4, fork_wire),
+            [logical]
+        );
+        // Unquoted bare path is never undoubled.
+        assert_eq!(
+            gdetokenize_for(ServerTextProfile::GserverV2Seihai, r#"C:\\tmp"#),
+            [r#"C:\\tmp"#]
+        );
+        assert_eq!(
+            ServerTextProfile::parse("fork"),
+            Some(ServerTextProfile::GserverV2Seihai)
+        );
+        assert_eq!(ServerTextProfile::default().as_str(), "seihai-gserver");
+        assert_eq!(
+            ServerTextProfile::parse("legacy"),
+            Some(ServerTextProfile::SeihaiGserverLegacy)
+        );
+    }
+
+    /// Each profile's encoder is the one its decoder reverses, so a save and
+    /// a read back give the same script (#56). For the legacy seihai-gserver
+    /// the doubled form grew one backslash per save.
+    #[test]
+    fn server_text_profiles_encode_what_they_decode() {
+        let lines = [r#"echo("C:\tmp", 1);"#, "}", r#"x = "a\\b";"#, ""];
+        for p in [
+            ServerTextProfile::SeihaiGserver,
+            ServerTextProfile::SeihaiGserverLegacy,
+            ServerTextProfile::GserverV2Seihai,
+            ServerTextProfile::GserverV2Beta4,
+        ] {
+            assert_eq!(
+                gdetokenize_for(p, &rc_tokenize_for(p, &lines)),
+                lines,
+                "{p}"
+            );
+        }
+        assert_eq!(
+            rc_tokenize_for(ServerTextProfile::SeihaiGserverLegacy, &[r#"a\b c"#]),
+            r#""a\b c""#
+        );
+        assert_eq!(
+            rc_tokenize_for(ServerTextProfile::GserverV2Seihai, &[r#"a\b c"#]),
+            r#""a\\b c""#
+        );
+        assert_eq!(rc_tokenize(&[r#"a\b c"#]), r#""a\\b c""#);
+    }
+
+    #[test]
+    fn server_text_profile_from_identity() {
+        use ServerTextProfile as P;
+        assert_eq!(
+            P::from_identity("Server: seihai-gserver 0.9.0"),
+            Some(P::SeihaiGserver)
+        );
+        assert_eq!(
+            P::from_identity("Server: GServer-v2 (Seihai) 4.0.0-beta"),
+            Some(P::GserverV2Seihai)
+        );
+        assert_eq!(
+            P::from_identity("Server: GS2Emu 4.0.0-beta"),
+            Some(P::GserverV2Beta4)
+        );
+        assert_eq!(P::from_identity("New NC: labnc"), None);
+        assert_eq!(P::from_identity("Server: something else"), None);
+    }
 
     #[test]
     fn gint5_matches_the_capture() {

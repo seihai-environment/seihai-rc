@@ -12,13 +12,13 @@ use seihai_core::protocol::{read_gshort, split_messages, zlib_decompress, Messag
 use seihai_rc::link::Codec;
 use seihai_rc::nc::{
     npc_delete_message, npc_get_message, npc_script_get_message, npc_script_set_message,
-    weapon_delete_message, weapon_get_message, weapon_list_message, weapon_set_message, NcSession,
-    NC_CLASS_DELETE, NC_CLASS_DELETE_NOTIFY, NC_CLASS_GET, NC_CLASS_NAME, NC_CLASS_SCRIPT,
-    NC_CLASS_SET, NC_NPC_ATTRIBUTES, NC_NPC_REMOVED, NC_NPC_ROW, NC_NPC_SCRIPT, NC_WEAPON_NAMES,
-    NC_WEAPON_SCRIPT, NPC_PROP_LEVEL, NPC_PROP_NAME, NPC_PROP_TYPE,
+    representable_npc_class_script, weapon_delete_message, weapon_get_message, weapon_list_message,
+    weapon_set_message, NcSession, NC_CLASS_DELETE, NC_CLASS_DELETE_NOTIFY, NC_CLASS_GET,
+    NC_CLASS_NAME, NC_CLASS_SCRIPT, NC_NPC_ATTRIBUTES, NC_NPC_REMOVED, NC_NPC_ROW, NC_NPC_SCRIPT,
+    NC_RC_CHAT, NC_WEAPON_NAMES, NC_WEAPON_SCRIPT, NPC_PROP_LEVEL, NPC_PROP_NAME, NPC_PROP_TYPE,
 };
 use seihai_rc::rc::{discover_npc_servers, LoginParams, RcKind};
-use seihai_rc::wire::{gchar, message, push_gint3, push_gshort, push_gstring};
+use seihai_rc::wire::{gchar, message, push_gint3, push_gshort, push_gstring, ServerTextProfile};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(200);
@@ -139,6 +139,21 @@ enum NcPlan {
         payload: Vec<u8>,
         reply: Vec<Vec<u8>>,
     },
+    /// Read one frame and require these messages, in order, then answer.
+    Expect {
+        messages: Vec<(u8, Vec<u8>)>,
+        reply: Vec<Vec<u8>>,
+    },
+    /// Send `greet` after the login, then as [`NcPlan::Expect`].
+    GreetExpect {
+        greet: Vec<Vec<u8>>,
+        messages: Vec<(u8, Vec<u8>)>,
+        reply: Vec<Vec<u8>>,
+    },
+}
+
+fn parts(msg: &[u8]) -> (u8, Vec<u8>) {
+    (msg[0].wrapping_sub(0x20), msg[1..].to_vec())
 }
 
 fn fake_nc(plan: NcPlan) -> (String, thread::JoinHandle<Vec<Message>>) {
@@ -159,6 +174,11 @@ fn fake_nc(plan: NcPlan) -> (String, thread::JoinHandle<Vec<Message>>) {
         match plan {
             NcPlan::Push(msgs) => send_msgs(&mut stream, &mut codec, &msgs),
             NcPlan::Reply { id, payload, reply } => {
+                send_msgs(
+                    &mut stream,
+                    &mut codec,
+                    &[message(74, b"Server: seihai-gserver 0.9.0")],
+                );
                 let frame = read_raw_frame(&mut stream).expect("request frame");
                 let msgs = split_messages(&codec.decode(&frame).unwrap());
                 assert_eq!(msgs.len(), 1, "{msgs:?}");
@@ -169,12 +189,53 @@ fn fake_nc(plan: NcPlan) -> (String, thread::JoinHandle<Vec<Message>>) {
                     send_msgs(&mut stream, &mut codec, &reply);
                 }
             }
+            NcPlan::Expect { messages, reply } => {
+                send_msgs(
+                    &mut stream,
+                    &mut codec,
+                    &[message(74, b"Server: seihai-gserver 0.9.0")],
+                );
+                seen = expect_frame(&mut stream, &mut codec, &messages, &reply);
+            }
+            NcPlan::GreetExpect {
+                greet,
+                messages,
+                reply,
+            } => {
+                let initial = if greet.is_empty() {
+                    vec![npc_row(2, "bell", "OBJECT", "start.nw")]
+                } else {
+                    greet
+                };
+                send_msgs(&mut stream, &mut codec, &initial);
+                seen = expect_frame(&mut stream, &mut codec, &messages, &reply);
+            }
         }
         let mut rest = Vec::new();
         let _ = stream.read_to_end(&mut rest);
         seen
     });
     (addr, handle)
+}
+
+/// Read one frame, require `messages` in order, then send `reply`.
+fn expect_frame(
+    stream: &mut TcpStream,
+    codec: &mut Codec,
+    messages: &[(u8, Vec<u8>)],
+    reply: &[Vec<u8>],
+) -> Vec<Message> {
+    let frame = read_raw_frame(stream).expect("request frame");
+    let msgs = split_messages(&codec.decode(&frame).unwrap());
+    assert_eq!(msgs.len(), messages.len(), "{msgs:?}");
+    for (msg, (id, payload)) in msgs.iter().zip(messages) {
+        assert_eq!(msg.id, *id, "{msgs:?}");
+        assert_eq!(&msg.payload, payload);
+    }
+    if !reply.is_empty() {
+        send_msgs(stream, codec, reply);
+    }
+    msgs
 }
 
 fn params(kind: RcKind) -> LoginParams {
@@ -185,6 +246,7 @@ fn params(kind: RcKind) -> LoginParams {
         password: "labpw".into(),
         key: 0x35,
         nickname: None,
+        identity: None,
     }
 }
 
@@ -415,11 +477,14 @@ fn npc_get_set_delete_and_script_round_trip() {
         npc_script_get_message(12).unwrap()[1..]
     );
 
-    let set = npc_script_set_message(12, "return;").unwrap();
-    let (addr, handle) = fake_nc(NcPlan::Reply {
-        id: 109,
-        payload: set[1..].to_vec(),
-        reply: vec![],
+    let set = npc_script_set_message(ServerTextProfile::default(), 12, "return;").unwrap();
+    let get = npc_script_get_message(12).unwrap();
+    let (addr, handle) = fake_nc(NcPlan::Expect {
+        messages: vec![parts(&set), parts(&get)],
+        reply: vec![
+            message(74, b"NPC script of labnpc updated by labrc"),
+            message(NC_NPC_SCRIPT, &set[1..]),
+        ],
     });
     let output = cli(&[
         "nc",
@@ -438,7 +503,7 @@ fn npc_get_set_delete_and_script_round_trip() {
         "5",
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(stdout(&output), "sent NPC script for 12\n");
+    assert_eq!(stdout(&output), "observed NPC script for 12\n");
     handle.join().unwrap();
 
     let (addr, handle) = fake_nc(NcPlan::Reply {
@@ -513,10 +578,16 @@ fn class_list_get_set_and_delete() {
     assert_eq!(stdout(&output), "return;\n");
     handle.join().unwrap();
 
-    let (addr, handle) = fake_nc(NcPlan::Reply {
-        id: NC_CLASS_SET,
-        payload: b"%Guardreturn;".to_vec(),
-        reply: vec![],
+    let set =
+        seihai_rc::nc::class_set_message(ServerTextProfile::default(), "Guard", "return;").unwrap();
+    let get = seihai_rc::nc::class_get_message("Guard").unwrap();
+    let (addr, handle) = fake_nc(NcPlan::Expect {
+        messages: vec![parts(&set), parts(&get)],
+        reply: vec![
+            message(NC_CLASS_NAME, b"Guard"),
+            message(74, b"labnc updated class Guard"),
+            message(NC_CLASS_SCRIPT, &set[1..]),
+        ],
     });
     let output = cli(&[
         "nc",
@@ -535,15 +606,14 @@ fn class_list_get_set_and_delete() {
         "5",
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(stdout(&output), "sent class Guard\n");
+    assert_eq!(stdout(&output), "observed class Guard\n");
     handle.join().unwrap();
 
-    let mut name = Vec::new();
-    push_gstring(&mut name, b"Guard");
+    // 119 and 188 carry the bare class name (seihai-gserver-v2, lab run 2026-11-12).
     let (addr, handle) = fake_nc(NcPlan::Reply {
         id: NC_CLASS_DELETE,
-        payload: name.clone(),
-        reply: vec![message(NC_CLASS_DELETE_NOTIFY, &name)],
+        payload: b"Guard".to_vec(),
+        reply: vec![message(NC_CLASS_DELETE_NOTIFY, b"Guard")],
     });
     let output = cli(&[
         "nc",
@@ -560,13 +630,18 @@ fn class_list_get_set_and_delete() {
         "5",
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(stdout(&output), "deleted Guard\n");
-    assert_eq!(handle.join().unwrap()[0].payload, name);
+    assert_eq!(
+        stdout(&output),
+        "deleted Guard
+"
+    );
+    assert_eq!(handle.join().unwrap()[0].payload, b"Guard");
 
+    // No 188 (the fork sends none for a class it does not have): a failure.
     let (addr, handle) = fake_nc(NcPlan::Reply {
         id: NC_CLASS_DELETE,
-        payload: name,
-        reply: vec![message(NC_CLASS_DELETE_NOTIFY, b"Guard")],
+        payload: b"Guard".to_vec(),
+        reply: vec![message(74, b"error: Guard does not exist on this server!")],
     });
     let output = cli(&[
         "nc",
@@ -584,7 +659,7 @@ fn class_list_get_set_and_delete() {
     ]);
     assert!(!output.status.success(), "{}", stdout(&output));
     let err = stderr(&output);
-    assert!(err.contains("bare class name"), "{err}");
+    assert!(err.contains("only when the class existed"), "{err}");
     handle.join().unwrap();
 }
 
@@ -615,7 +690,9 @@ fn weapon_list_get_set_and_delete() {
     let get = weapon_get_message("sword").unwrap();
     let mut script = Vec::new();
     push_gstring(&mut script, b"sword");
+    script.push(gchar(0));
     push_gstring(&mut script, b"sword.png");
+    script.push(gchar(1));
     push_gshort(&mut script, 7);
     script.extend_from_slice(b"return;");
     let (addr, handle) = fake_nc(NcPlan::Reply {
@@ -647,10 +724,14 @@ fn weapon_list_get_set_and_delete() {
     handle.join().unwrap();
 
     let set = weapon_set_message("sword", "sword.png", "return;").unwrap();
-    let (addr, handle) = fake_nc(NcPlan::Reply {
-        id: set[0].wrapping_sub(0x20),
-        payload: set[1..].to_vec(),
-        reply: vec![],
+    let get = weapon_get_message("sword").unwrap();
+    let (addr, handle) = fake_nc(NcPlan::Expect {
+        messages: vec![parts(&set), parts(&get)],
+        reply: vec![
+            message(74, b"Weapon sword updated by labrc"),
+            message(NC_WEAPON_NAMES, b"%sword"),
+            weapon_script_reply("sword", "sword.png", b"return;"),
+        ],
     });
     let output = cli(&[
         "nc",
@@ -671,7 +752,7 @@ fn weapon_list_get_set_and_delete() {
         "5",
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(stdout(&output), "sent weapon sword\n");
+    assert_eq!(stdout(&output), "observed weapon sword\n");
     handle.join().unwrap();
 
     let delete = weapon_delete_message("sword").unwrap();
@@ -700,12 +781,25 @@ fn weapon_list_get_set_and_delete() {
 }
 
 #[test]
-fn a_script_line_break_is_refused_before_connect() {
-    let nc = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = nc.local_addr().unwrap().to_string();
-    nc.set_nonblocking(true).unwrap();
+fn a_script_with_line_breaks_goes_tokenized() {
+    // As the 2004 RC sent it (lab 2026-11-13): one tokenized item per line.
     let path = std::env::temp_dir().join("seihai-rc-script-break.txt");
-    std::fs::write(&path, "line\nbreak").unwrap();
+    std::fs::write(
+        &path,
+        "// lab npc script\nif (created) {\n  this.lab = 1;\n}\n",
+    )
+    .unwrap();
+    let set = npc_script_set_message(
+        ServerTextProfile::default(),
+        12,
+        "// lab npc script\nif (created) {\n  this.lab = 1;\n}\n",
+    )
+    .unwrap();
+    let get = npc_script_get_message(12).unwrap();
+    let (addr, handle) = fake_nc(NcPlan::Expect {
+        messages: vec![parts(&set), parts(&get)],
+        reply: vec![message(NC_NPC_SCRIPT, &set[1..])],
+    });
     let output = cli(&[
         "nc",
         "npc",
@@ -717,18 +811,339 @@ fn a_script_line_break_is_refused_before_connect() {
         &addr,
         "--account",
         "labnc",
+        "--settle",
+        "200",
+        "--timeout",
+        "5",
     ]);
-    assert!(!output.status.success(), "{}", stderr(&output));
-    assert!(
-        stderr(&output).contains("still needs a lab check"),
-        "{}",
-        stderr(&output)
-    );
-    match nc.accept() {
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-        other => panic!("connected despite the line break: {other:?}"),
-    }
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "observed NPC script for 12\n");
+    handle.join().unwrap();
     let _ = std::fs::remove_file(&path);
+}
+
+fn weapon_script_reply(name: &str, image: &str, script: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_gstring(&mut payload, name.as_bytes());
+    payload.push(gchar(0));
+    push_gstring(&mut payload, image.as_bytes());
+    payload.push(gchar(1));
+    push_gshort(&mut payload, script.len() as u16);
+    payload.extend_from_slice(script);
+    message(NC_WEAPON_SCRIPT, &payload)
+}
+
+/// Id 160 whose script bytes are a fixture, not this client's set encoding.
+fn npc_script_reply(id: u32, script_on_wire: &[u8]) -> Vec<u8> {
+    let mut payload = gint3_only(id);
+    payload.extend_from_slice(script_on_wire);
+    message(NC_NPC_SCRIPT, &payload)
+}
+
+#[test]
+fn npc_save_readback_keeps_a_trailing_empty_field() {
+    // One final line feed is omitted on a set. The empty field before that
+    // stays in the text this client can represent. The reply fixtures quote
+    // every field, including the empty one, so they are not the bytes this
+    // client writes.
+    let script = "lab line\n\n";
+    let expected = representable_npc_class_script(script);
+    assert_eq!(expected, "lab line\n");
+    let set = npc_script_set_message(ServerTextProfile::default(), 12, script).unwrap();
+    let get = npc_script_get_message(12).unwrap();
+    let messages = vec![parts(&set), parts(&get)];
+    let quoted_match = b"\"lab line\",\"\"";
+    let dropped = b"\"lab line\"";
+    let extra = b"\"lab line\",\"\",\"\"";
+    assert_ne!(&set[4..], quoted_match);
+    assert_ne!(&set[4..], dropped);
+    assert_ne!(&set[4..], extra);
+
+    let (addr, handle) = fake_nc(NcPlan::Expect {
+        messages: messages.clone(),
+        reply: vec![npc_script_reply(12, quoted_match)],
+    });
+    let output = npc_set(&addr, script);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "observed NPC script for 12\n");
+    handle.join().unwrap();
+
+    let (addr, handle) = fake_nc(NcPlan::Expect {
+        messages: messages.clone(),
+        reply: vec![npc_script_reply(12, dropped)],
+    });
+    let output = npc_set(&addr, script);
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let err = stderr(&output);
+    assert!(err.contains("other script text"), "{err}");
+    assert!(err.contains("(8 bytes)"), "{err}");
+    assert!(err.contains("(9 bytes)"), "{err}");
+    assert!(!stdout(&output).contains("observed"), "{}", stdout(&output));
+    handle.join().unwrap();
+
+    let (addr, handle) = fake_nc(NcPlan::Expect {
+        messages,
+        reply: vec![npc_script_reply(12, extra)],
+    });
+    let output = npc_set(&addr, script);
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let err = stderr(&output);
+    assert!(err.contains("other script text"), "{err}");
+    assert!(err.contains("(10 bytes)"), "{err}");
+    assert!(err.contains("(9 bytes)"), "{err}");
+    assert!(!err.contains("no matching script"), "{err}");
+    assert!(!stdout(&output).contains("observed"), "{}", stdout(&output));
+    handle.join().unwrap();
+}
+
+/// rc writes and reads NC script text the way the server names itself in its
+/// `Server: ` line (#56). Every current server doubles backslashes inside
+/// quoted lines (seihai-gserver since #160); a seihai-gserver from before
+/// that keeps them as sent and is picked with `--server-profile legacy`.
+/// No profile gains a backslash per save.
+#[test]
+fn npc_save_follows_the_servers_text_profile() {
+    let script = "echo(\"C:\\tmp\", 1);";
+    let doubled: &[u8] = b"\"echo(\"\"C:\\\\tmp\"\", 1);\"";
+    let literal: &[u8] = b"\"echo(\"\"C:\\tmp\"\", 1);\"";
+    let get = npc_script_get_message(12).unwrap();
+    let cases = [
+        (
+            Some("Server: GServer-v2 (Seihai) 4.0.0-beta"),
+            None,
+            ServerTextProfile::GserverV2Seihai,
+            doubled,
+        ),
+        (
+            Some("Server: seihai-gserver 0.9.0"),
+            None,
+            ServerTextProfile::SeihaiGserver,
+            doubled,
+        ),
+        (None, None, ServerTextProfile::SeihaiGserver, doubled),
+        (
+            None,
+            Some("legacy"),
+            ServerTextProfile::SeihaiGserverLegacy,
+            literal,
+        ),
+    ];
+    for (banner, flag, profile, wire) in cases {
+        let set = npc_script_set_message(profile, 12, script).unwrap();
+        assert_eq!(&set[4..], wire, "{banner:?}");
+        let greet = banner
+            .map(|b| vec![message(NC_RC_CHAT, b.as_bytes())])
+            .unwrap_or_default();
+        let (addr, handle) = fake_nc(NcPlan::GreetExpect {
+            greet,
+            messages: vec![parts(&set), parts(&get)],
+            reply: vec![npc_script_reply(12, wire)],
+        });
+        let output = match flag {
+            Some(f) => npc_set_with(&addr, script, &["--server-profile", f]),
+            None => npc_set(&addr, script),
+        };
+        assert!(output.status.success(), "{banner:?}: {}", stderr(&output));
+        assert_eq!(stdout(&output), "observed NPC script for 12\n");
+        assert!(
+            stderr(&output).contains(&format!("server text profile {profile}")),
+            "{}",
+            stderr(&output)
+        );
+        handle.join().unwrap();
+    }
+}
+
+fn npc_set(addr: &str, script: &str) -> Output {
+    npc_set_with(addr, script, &[])
+}
+
+fn npc_set_with(addr: &str, script: &str, extra: &[&str]) -> Output {
+    let mut args = vec![
+        "nc",
+        "npc",
+        "set",
+        "12",
+        "--script",
+        script,
+        "--server",
+        addr,
+        "--account",
+        "labnc",
+        "--settle",
+        "200",
+        "--timeout",
+        "5",
+    ];
+    args.extend_from_slice(extra);
+    cli(&args)
+}
+
+#[test]
+fn npc_set_readback_distinguishes_the_outcomes() {
+    let set = npc_script_set_message(ServerTextProfile::default(), 12, "return;").unwrap();
+    let get = npc_script_get_message(12).unwrap();
+    let messages = vec![parts(&set), parts(&get)];
+
+    let (addr, handle) = fake_nc(NcPlan::Expect {
+        messages: messages.clone(),
+        reply: vec![
+            message(74, b"NPC script of labnpc updated by labrc"),
+            message(NC_NPC_SCRIPT, &{
+                let mut old = gint3_only(12);
+                old.extend_from_slice(b"old;");
+                old
+            }),
+        ],
+    });
+    let output = npc_set(&addr, "return;");
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let err = stderr(&output);
+    assert!(err.contains("other script text"), "{err}");
+    assert!(!err.contains("refused"), "{err}");
+    assert!(!stdout(&output).contains("observed"), "{}", stdout(&output));
+    handle.join().unwrap();
+
+    let (addr, handle) = fake_nc(NcPlan::Expect {
+        messages: messages.clone(),
+        reply: vec![
+            message(74, b"NPC script of labnpc updated by labrc"),
+            message(NC_CLASS_NAME, b"Guard"),
+        ],
+    });
+    let output = npc_set(&addr, "return;");
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let err = stderr(&output);
+    assert!(err.contains("no matching script"), "{err}");
+    assert!(err.contains("id 74"), "{err}");
+    assert!(!err.contains("other script text"), "{err}");
+    handle.join().unwrap();
+
+    let (addr, handle) = fake_nc(NcPlan::Expect {
+        messages: messages.clone(),
+        reply: vec![message(NC_NPC_SCRIPT, &{
+            let mut other = gint3_only(99);
+            other.extend_from_slice(b"return;");
+            other
+        })],
+    });
+    let output = npc_set(&addr, "return;");
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let err = stderr(&output);
+    assert!(err.contains("no matching script"), "{err}");
+    assert!(
+        err.contains("script 99") || err.contains("[npc] script 99"),
+        "{err}"
+    );
+    handle.join().unwrap();
+
+    let (addr, handle) = fake_nc(NcPlan::Expect {
+        messages: messages.clone(),
+        reply: vec![message(74, b"error: NPC script was not saved")],
+    });
+    let output = npc_set(&addr, "return;");
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let err = stderr(&output);
+    assert!(err.contains("refused"), "{err}");
+    assert!(err.contains("error: NPC script was not saved"), "{err}");
+    assert!(!err.contains("disconnected"), "{err}");
+    assert!(!err.contains("no matching script"), "{err}");
+    handle.join().unwrap();
+
+    let (addr, handle) = fake_nc(NcPlan::Expect {
+        messages,
+        reply: vec![message(16, b"dropped")],
+    });
+    let output = npc_set(&addr, "return;");
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let err = stderr(&output);
+    assert!(err.contains("disconnected"), "{err}");
+    assert!(err.contains("dropped"), "{err}");
+    assert!(!err.contains("refused"), "{err}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn npc_add_reset_and_flags() {
+    let mut row = gint3_only(1001);
+    row.push(0x20 + 50);
+    row.push(0x20 + 6);
+    row.extend_from_slice(b"labnpc");
+    let (addr, handle) = fake_nc(NcPlan::Reply {
+        id: 111,
+        payload: b"labnpc,1001,OBJECT,labnc,npcdemo_start.nw,20,25".to_vec(),
+        reply: vec![message(158, &row)],
+    });
+    let output = cli(&[
+        "nc",
+        "npc",
+        "add",
+        "labnpc",
+        "1001",
+        "OBJECT",
+        "npcdemo_start.nw",
+        "20",
+        "25",
+        "--server",
+        &addr,
+        "--account",
+        "labnc",
+        "--settle",
+        "200",
+        "--timeout",
+        "5",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "added 1001\n");
+    handle.join().unwrap();
+
+    let (addr, handle) = fake_nc(NcPlan::Reply {
+        id: 105,
+        payload: gint3_only(1001),
+        reply: vec![message(29, &gint3_only(1001))],
+    });
+    let output = cli(&[
+        "nc",
+        "npc",
+        "reset",
+        "1001",
+        "--server",
+        &addr,
+        "--account",
+        "labnc",
+        "--settle",
+        "200",
+        "--timeout",
+        "5",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "reset 1001\n");
+    handle.join().unwrap();
+
+    let mut flags = gint3_only(1001);
+    flags.extend_from_slice(b"labnpcflag=1,\"other.flag=a b\"");
+    let (addr, handle) = fake_nc(NcPlan::Reply {
+        id: 108,
+        payload: gint3_only(1001),
+        reply: vec![message(161, &flags)],
+    });
+    let output = cli(&[
+        "nc",
+        "npc",
+        "flags",
+        "1001",
+        "--server",
+        &addr,
+        "--account",
+        "labnc",
+        "--settle",
+        "200",
+        "--timeout",
+        "5",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "labnpcflag=1\nother.flag=a b\n");
+    handle.join().unwrap();
 }
 
 #[test]

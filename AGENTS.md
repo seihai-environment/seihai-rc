@@ -25,6 +25,9 @@ request seems to ask otherwise; ask the owner (Squirrel, GitHub `squirelworks`) 
   `// Modified by the Seihai project, YYYY-MM-DD: see CHANGES-SEIHAI.md.`
 - Every change gets a row in `CHANGES-SEIHAI.md`.
 - Every release attaches the full source archive (the workflow does this).
+- A PR does not bump the version: it adds a line to `docs/releases/unreleased.md`.
+  Only a release PR (with `Release: vX.Y.Z` in its body) changes the version, and
+  `version-guard` checks it. See VERSIONING.md.
 
 ## No real servers, no decompiles
 
@@ -53,3 +56,7 @@ request seems to ask otherwise; ask the owner (Squirrel, GitHub `squirelworks`) 
   once CI exists; open a PR and let CI pass.
 - Commit messages: a short summary line, then why. Say which real clients were
   checked.
+
+## macOS builds
+
+macOS is built and tested on the lab's Sequoia (macOS 15) VM with the same build and test commands the Linux job runs; GitHub CI covers Linux and Windows.
