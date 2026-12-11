@@ -10,7 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 
 use crate::accounts::Account;
-use crate::live::{warp_command, Command, LiveSession, LoginForm, RcView, ServerKind, Status};
+use crate::live::{
+    warp_command, Command, LiveSession, LoginForm, RcView, ServerKind, Status, Update,
+};
 use crate::live_nc::{LiveNc, NcCommand, NcView, ScriptTarget};
 
 /// How often the window looks for updates when nothing else repaints it.
@@ -60,11 +62,30 @@ enum Tab {
     Server,
 }
 
+#[derive(Default)]
+struct ServerEditor {
+    text: String,
+    /// The text a readback may replace without discarding a draft.
+    replaceable_text: String,
+}
+
+impl ServerEditor {
+    fn allow_readback(&mut self) {
+        self.replaceable_text.clone_from(&self.text);
+    }
+
+    fn readback(&mut self, lines: &[String]) {
+        let text = lines.join("\n");
+        if self.text == self.replaceable_text {
+            self.text.clone_from(&text);
+        }
+        self.replaceable_text = text;
+    }
+}
+
 struct ServerTab {
     kind: ServerKind,
-    text: String,
-    /// The lines the editor was last filled from, per kind.
-    loaded: std::collections::HashMap<ServerKind, Vec<String>>,
+    editors: std::collections::HashMap<ServerKind, ServerEditor>,
     /// Kinds already asked for once on opening.
     asked: std::collections::HashSet<ServerKind>,
     save_armed: bool,
@@ -74,11 +95,17 @@ impl Default for ServerTab {
     fn default() -> Self {
         Self {
             kind: ServerKind::Options,
-            text: String::new(),
-            loaded: Default::default(),
+            editors: Default::default(),
             asked: Default::default(),
             save_armed: false,
         }
+    }
+}
+
+impl ServerTab {
+    fn select(&mut self, kind: ServerKind) {
+        self.kind = kind;
+        self.save_armed = false;
     }
 }
 
@@ -116,6 +143,33 @@ struct FilesTab {
     /// A fetch waiting to be written to this local path.
     save_to: Option<(String, String)>,
     delete_armed: bool,
+}
+
+impl FilesTab {
+    fn begin_download(
+        &mut self,
+        path: String,
+        local: String,
+        send: impl FnOnce(Command) -> bool,
+    ) -> bool {
+        if self.save_to.is_some() || !send(Command::FileGet(path.clone())) {
+            return false;
+        }
+        self.save_to = Some((path, local));
+        true
+    }
+
+    fn take_download_destination(&mut self, path: &str) -> Option<String> {
+        if self
+            .save_to
+            .as_ref()
+            .is_some_and(|(wanted, _)| wanted == path)
+        {
+            self.save_to.take().map(|(_, local)| local)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Default)]
@@ -336,6 +390,13 @@ impl App {
         };
         ui.heading(format!("{} {}", e.id, e.account));
         ui.label(format!("nickname: {}", e.nickname));
+        ui.label(format!("status: {}", e.status));
+        let community = if e.community.is_empty() {
+            "(none)"
+        } else {
+            &e.community
+        };
+        ui.label(format!("community: {community}"));
         if !e.is_rc() {
             ui.label(format!("level: {}", e.level));
         }
@@ -409,16 +470,30 @@ impl App {
                     .desired_width(ui.available_width() - 220.0),
             );
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.button("Send").clicked() || enter) && !self.chat.is_empty() {
-                let line = std::mem::take(&mut self.chat);
+            if let Some(line) = (ui.button("Send").clicked() || enter)
+                .then(|| take_chat_draft(&mut self.chat))
+                .flatten()
+            {
                 self.send(Command::Chat(line));
                 edit.request_focus();
             }
-            if ui.button("Message all").clicked() && !self.chat.is_empty() {
-                let text = std::mem::take(&mut self.chat);
+            if let Some(text) = ui
+                .button("Message all")
+                .clicked()
+                .then(|| take_chat_draft(&mut self.chat))
+                .flatten()
+            {
                 self.send(Command::AdminAll(text));
             }
         });
+    }
+}
+
+fn take_chat_draft(draft: &mut String) -> Option<String> {
+    if draft.trim().is_empty() {
+        None
+    } else {
+        Some(std::mem::take(draft))
     }
 }
 
@@ -427,7 +502,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         if let Some(live) = &self.live {
             for u in live.drain() {
-                self.view.apply(u);
+                self.apply_rc_update(u);
             }
         }
         if let Some(live) = &self.nc.live {
@@ -539,6 +614,48 @@ fn confirm_button(ui: &mut egui::Ui, armed: &mut bool, label: &str) -> bool {
 }
 
 impl App {
+    fn server_editor(&mut self, kind: ServerKind) -> &mut ServerEditor {
+        let readbacks = &self.view.server;
+        self.server.editors.entry(kind).or_insert_with(|| {
+            let mut editor = ServerEditor::default();
+            if let Some(lines) = readbacks.get(&kind) {
+                editor.readback(lines);
+            }
+            editor
+        })
+    }
+
+    fn apply_rc_update(&mut self, update: Update) {
+        let saved = match &update {
+            Update::ServerText { kind, lines } => {
+                self.server_editor(*kind).readback(lines);
+                None
+            }
+            Update::File { path, data } => {
+                self.files.take_download_destination(path).map(|local| {
+                    match std::fs::write(&local, data) {
+                        Ok(()) => format!("[saved] {path} to {local} ({} bytes)", data.len()),
+                        Err(e) => format!("[error] could not write {local}: {e}"),
+                    }
+                })
+            }
+            Update::FileFailed { path, .. } => {
+                self.files.take_download_destination(path);
+                None
+            }
+            Update::Closed(_) | Update::LoginFailed(_) => {
+                self.files.save_to = None;
+                None
+            }
+            _ => None,
+        };
+        self.view.apply(update);
+        if let Some(line) = saved {
+            self.view.log.push(line);
+            self.view.file = None;
+        }
+    }
+
     /// Fill forms from what arrived: an account read, a fetched file to
     /// save, a script to edit, an NPC-server address.
     fn after_updates(&mut self) {
@@ -549,25 +666,7 @@ impl App {
             self.accounts.edit = a.clone();
             self.accounts.loaded = Some(a);
         }
-        if let (Some((path, data)), Some((want, local))) = (&self.view.file, &self.files.save_to) {
-            if path == want {
-                let line = match std::fs::write(local, data) {
-                    Ok(()) => format!("[saved] {path} to {local} ({} bytes)", data.len()),
-                    Err(e) => format!("[error] could not write {local}: {e}"),
-                };
-                self.view.log.push(line);
-                self.files.save_to = None;
-                self.view.file = None;
-            }
-        }
         self.nc.take_script();
-        let kind = self.server.kind;
-        if let Some(lines) = self.view.server.get(&kind) {
-            if self.server.loaded.get(&kind) != Some(lines) {
-                self.server.text = lines.join("\n");
-                self.server.loaded.insert(kind, lines.clone());
-            }
-        }
         if self.nc.addr.is_empty() {
             if let Some(a) = self.view.npc_servers.first() {
                 self.nc.addr = a.clone();
@@ -741,13 +840,25 @@ impl App {
                 return;
             };
             ui.heading(&path);
-            if ui.button("Download to the local file").clicked() {
+            if ui
+                .add_enabled(
+                    self.files.save_to.is_none(),
+                    egui::Button::new("Download to the local file"),
+                )
+                .clicked()
+            {
                 if local.is_empty() {
                     self.view.log.push("[error] give a local file".into());
-                } else {
-                    self.files.save_to = Some((path.clone(), local.clone()));
-                    self.send(Command::FileGet(path.clone()));
+                } else if !self.files.begin_download(path.clone(), local, |command| {
+                    self.live.as_ref().is_some_and(|live| live.send(command))
+                }) {
+                    self.view
+                        .log
+                        .push("[error] could not start download".into());
                 }
+            }
+            if self.files.save_to.is_some() {
+                ui.label("Download pending.");
             }
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut self.files.new_name);
@@ -992,26 +1103,20 @@ impl App {
                     .clicked()
                     && self.server.kind != kind
                 {
-                    self.server.kind = kind;
-                    self.server.save_armed = false;
-                    self.server.text = self
-                        .view
-                        .server
-                        .get(&kind)
-                        .map(|l| l.join("\n"))
-                        .unwrap_or_default();
+                    self.server.select(kind);
                 }
             }
             ui.separator();
             let kind = self.server.kind;
             if ui.button("Read").clicked() {
-                self.server.loaded.remove(&kind);
+                self.server_editor(kind).allow_readback();
                 self.send(Command::ServerGet(kind));
             }
             if confirm_button(ui, &mut self.server.save_armed, "Save") {
-                let text = self.server.text.clone();
+                let editor = self.server_editor(kind);
+                editor.allow_readback();
+                let text = editor.text.clone();
                 self.view.expect_server_set(kind, &text);
-                self.server.loaded.remove(&kind);
                 self.send(Command::ServerSet(kind, text));
             }
             if let Some(lines) = self.view.server.get(&kind) {
@@ -1022,17 +1127,36 @@ impl App {
             ServerKind::Flags => "One flag per line, name=value. Save replaces them all.",
             _ => "One item per line. Save replaces the whole text and reads it back.",
         });
+        let kind = self.server.kind;
         egui::ScrollArea::vertical()
-            .id_salt("servertext")
+            .id_salt(("servertext", kind))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add(
-                    egui::TextEdit::multiline(&mut self.server.text)
+                    egui::TextEdit::multiline(&mut self.server_editor(kind).text)
+                        .id_salt(("servertext-input", kind))
                         .code_editor()
                         .desired_width(f32::INFINITY)
                         .desired_rows(24),
                 );
             });
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::take_chat_draft;
+
+    #[test]
+    fn blank_chat_drafts_are_not_consumed() {
+        for draft in ["", " ", "\t  ", "\u{a0}"] {
+            let mut text = draft.to_owned();
+            assert_eq!(take_chat_draft(&mut text), None);
+            assert_eq!(text, draft);
+        }
+        let mut text = "  hello  ".to_owned();
+        assert_eq!(take_chat_draft(&mut text).as_deref(), Some("  hello  "));
+        assert!(text.is_empty());
     }
 }
 
@@ -1128,6 +1252,126 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selected_player_and_rc_show_current_status_and_community() {
+        use crate::live::Update;
+        use crate::rc::{Event, PlayerEntry};
+
+        let context = egui::Context::default();
+        let rendered_labels = |app: &mut App| {
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| app.actions_panel(ui));
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut app = App::new(LoginForm::default());
+        let mut player = PlayerEntry {
+            id: 7,
+            account: "fixture-player".into(),
+            level: "fixture.nw".into(),
+            status: 2,
+            community: "Fixture community".into(),
+            ..Default::default()
+        };
+        let rc = PlayerEntry {
+            id: 8,
+            account: "fixture-rc".into(),
+            level: " ".into(),
+            ..Default::default()
+        };
+        app.view
+            .apply(Update::Event(Event::AddPlayer(player.clone())));
+        app.view.apply(Update::Event(Event::AddPlayer(rc)));
+
+        app.selected = Some(player.id);
+        let labels = rendered_labels(&mut app);
+        assert!(labels.iter().any(|text| text == "status: 2"));
+        assert!(labels
+            .iter()
+            .any(|text| text == "community: Fixture community"));
+        assert!(labels.iter().any(|text| text == "level: fixture.nw"));
+
+        player.status = 3;
+        player.community = "Updated community".into();
+        app.view
+            .apply(Update::Event(Event::UpdatePlayer(player.clone())));
+        let labels = rendered_labels(&mut app);
+        assert!(labels.iter().any(|text| text == "status: 3"));
+        assert!(labels
+            .iter()
+            .any(|text| text == "community: Updated community"));
+        assert!(!labels.iter().any(|text| text == "status: 2"));
+        assert!(!labels
+            .iter()
+            .any(|text| text == "community: Fixture community"));
+        assert_eq!(app.selected, Some(player.id));
+
+        app.selected = Some(8);
+        let labels = rendered_labels(&mut app);
+        assert!(labels.iter().any(|text| text == "status: 0"));
+        assert!(labels.iter().any(|text| text == "community: (none)"));
+        assert!(!labels.iter().any(|text| text.starts_with("level: ")));
+    }
+
+    #[test]
+    fn server_drafts_survive_switching_sections_and_unrelated_readback() {
+        use ServerKind::{Flags, Folders, Options};
+
+        let mut app = App::new(LoginForm::default());
+        app.view
+            .server
+            .insert(Options, vec!["description=Current".into()]);
+        assert_eq!(app.server_editor(Options).text, "description=Current");
+        app.server_editor(Options).text = "description=Draft".into();
+        app.server.save_armed = true;
+
+        app.server.select(Folders);
+        assert!(!app.server.save_armed);
+        app.apply_rc_update(Update::ServerText {
+            kind: Folders,
+            lines: vec!["fixture-folder".into()],
+        });
+        assert_eq!(app.server_editor(Folders).text, "fixture-folder");
+        app.server_editor(Folders).text = "fixture-other-folder".into();
+
+        app.apply_rc_update(Update::ServerText {
+            kind: Flags,
+            lines: vec!["fixture=1".into()],
+        });
+        app.apply_rc_update(Update::ServerText {
+            kind: Options,
+            lines: vec!["description=Unsolicited".into()],
+        });
+        app.server.select(Options);
+        assert_eq!(app.server_editor(Options).text, "description=Draft");
+        app.server.select(Folders);
+        assert_eq!(app.server_editor(Folders).text, "fixture-other-folder");
+        assert_eq!(app.server_editor(Flags).text, "fixture=1");
+    }
+
+    #[test]
+    fn requested_server_readback_replaces_only_the_text_present_at_request() {
+        let mut editor = ServerEditor::default();
+        editor.readback(&["description=Current".into()]);
+        editor.text = "description=Discarded draft".into();
+        editor.allow_readback();
+        editor.readback(&["description=Current".into()]);
+        assert_eq!(editor.text, "description=Current");
+
+        editor.text = "description=Submitted".into();
+        editor.allow_readback();
+        editor.text = "description=Edited while waiting".into();
+        editor.readback(&["description=Submitted".into()]);
+        assert_eq!(editor.text, "description=Edited while waiting");
+    }
+
+    #[test]
     fn another_login_clears_the_previous_servers_editors_and_confirmations() {
         let mut app = App::new(LoginForm::default());
         app.tab = Tab::Server;
@@ -1142,11 +1386,8 @@ mod tests {
         app.nc.target = Some(ScriptTarget::Npc(42));
         app.nc.text = "old script".into();
         app.nc.delete_armed = true;
-        app.server.text = "old options".into();
+        app.server_editor(ServerKind::Options).text = "old options".into();
         app.server.asked.insert(ServerKind::Options);
-        app.server
-            .loaded
-            .insert(ServerKind::Options, vec!["old options".into()]);
         app.server.save_armed = true;
         app.actions.kick_armed = Some(7);
         app.chat = "old chat".into();
@@ -1166,14 +1407,91 @@ mod tests {
         assert!(app.nc.text.is_empty());
         assert!(!app.nc.delete_armed);
         assert!(app.nc.live.is_none());
-        assert!(app.server.text.is_empty());
+        assert!(app.server.editors.is_empty());
         assert!(
             app.server.asked.is_empty(),
             "the new server needs a fresh read"
         );
-        assert!(app.server.loaded.is_empty());
         assert!(!app.server.save_armed);
         assert!(app.actions.kick_armed.is_none());
         assert!(app.chat.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod file_download_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn download_keeps_its_destination_and_clears_on_terminal_updates() {
+        let root = std::env::temp_dir().join(format!("seihai-rc-download-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        struct OwnedDir(PathBuf);
+        impl Drop for OwnedDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = OwnedDir(root);
+        let first = root.0.join("first.txt");
+        let second = root.0.join("second.txt");
+        let first_arg = first.to_str().unwrap().to_owned();
+        let second_arg = second.to_str().unwrap().to_owned();
+        let mut app = App::new(LoginForm::default());
+
+        assert!(!app
+            .files
+            .begin_download("first.txt".into(), first_arg.clone(), |_| false));
+        assert!(app.files.save_to.is_none());
+        assert!(app
+            .files
+            .begin_download("first.txt".into(), first_arg.clone(), |c| {
+                matches!(c, Command::FileGet(path) if path == "first.txt")
+            }));
+        assert!(!app
+            .files
+            .begin_download("second.txt".into(), second_arg.clone(), |_| {
+                panic!("second download must not be sent while the first is pending")
+            }));
+        app.apply_rc_update(Update::FileFailed {
+            path: "unrelated.txt".into(),
+            reason: "fixture".into(),
+        });
+        assert!(app.files.save_to.is_some());
+        app.apply_rc_update(Update::File {
+            path: "first.txt".into(),
+            data: b"first".to_vec(),
+        });
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert!(!second.exists());
+        assert!(app.files.save_to.is_none());
+
+        assert!(app
+            .files
+            .begin_download("second.txt".into(), second_arg.clone(), |_| true));
+        app.apply_rc_update(Update::FileFailed {
+            path: "second.txt".into(),
+            reason: "fixture".into(),
+        });
+        assert!(app.files.save_to.is_none());
+        assert!(!second.exists());
+
+        assert!(app
+            .files
+            .begin_download("second.txt".into(), second_arg, |_| true));
+        app.apply_rc_update(Update::Closed("fixture disconnect".into()));
+        assert!(app.files.save_to.is_none());
+        app.apply_rc_update(Update::File {
+            path: "second.txt".into(),
+            data: b"late".to_vec(),
+        });
+        assert!(!second.exists());
+
+        assert!(app
+            .files
+            .begin_download("first.txt".into(), first_arg, |_| true));
+        app.reset_server_tabs();
+        assert!(app.files.save_to.is_none());
     }
 }
